@@ -450,11 +450,16 @@ func TestAntigravityCreditsSameUpstreamRetry(t *testing.T) {
 		t.Fatal(errRegister)
 	}
 	creditCalls := 0
+	longRetry := 6 * time.Minute
 	manager.RegisterExecutor(&mockCustomErrorExecutor{
 		identifier: "antigravity",
 		executeFn: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 			if !AntigravityCreditsRequested(ctx) {
-				return cliproxyexecutor.Response{}, &Error{HTTPStatus: 429, Code: "quota_exhausted"}
+				return cliproxyexecutor.Response{}, issue7658StatusErr{
+					status:     http.StatusTooManyRequests,
+					msg:        `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`,
+					retryAfter: &longRetry,
+				}
 			}
 			creditCalls++
 			if auth.ID != authID || req.Model != model {

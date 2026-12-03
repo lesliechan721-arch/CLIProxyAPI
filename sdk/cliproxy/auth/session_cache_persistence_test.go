@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func sessionTestKey(id string) string { return "openai::" + id + "::gpt-test" }
@@ -30,6 +31,121 @@ func readSessionTestSnapshot(t *testing.T, path string) sessionSnapshot {
 		t.Fatal(errDecode)
 	}
 	return snapshot
+}
+
+func TestSessionCachePersistencePreservesBindingIdentityAndFailover(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-affinity.cache")
+	selector := NewSessionAffinitySelector(nil)
+	t.Cleanup(selector.Stop)
+	selector.cache.setAliases("auth-b", sessionBinding{
+		sessionID: "hdr:session", provider: "antigravity", callerScope: "caller",
+		aliasSessionIDs: []string{"conv:alias"},
+	}, true, "antigravity::hdr:session::model", "antigravity::conv:alias::model")
+	newSessionCachePersistence(selector.cache, path).flush()
+
+	restored := NewSessionAffinitySelector(nil)
+	t.Cleanup(restored.Stop)
+	restored.cache.configurePersistence(path, true)
+	sid, aliases, authID, crossAccount, ok := restored.cache.GetWithBinding("antigravity::conv:alias::model")
+	if !ok || sid != "hdr:session" || len(aliases) != 1 || aliases[0] != "conv:alias" || authID != "auth-b" || !crossAccount {
+		t.Fatalf("restored binding = %q %v %q %v %v", sid, aliases, authID, crossAccount, ok)
+	}
+	providers := map[string]struct{}{"antigravity": {}}
+	if got := restored.cache.latestSessionAuth("conv:alias", providers, "caller"); got != "auth-b" {
+		t.Fatalf("restored alias owner = %q, want auth-b", got)
+	}
+	if got := restored.cache.latestSessionAuth("conv:alias", providers, "other-caller"); got != "" {
+		t.Fatalf("restored alias crossed caller scopes: %q", got)
+	}
+}
+
+func TestSessionAffinityCacheHandoffUpdatesProtectedModels(t *testing.T) {
+	previous := NewSessionAffinitySelector(nil)
+	t.Cleanup(previous.Stop)
+	previous.cache.setSessionAliasesWithState("auth-a", "antigravity", "hdr:session", nil, false, "antigravity::hdr:session::protected")
+	next := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{RebindOnModels: []string{"protected"}})
+	t.Cleanup(next.Stop)
+	manager := NewManager(nil, previous, nil)
+	manager.SetSelector(next)
+	next.cache.setSessionAliasesWithState("auth-b", "antigravity", "hdr:session", nil, false, "antigravity::hdr:session::other")
+	if got, _, ok := next.cache.GetWithState("antigravity::hdr:session::protected"); !ok || got != "auth-a" {
+		t.Fatalf("protected binding after handoff = %q, %v, want auth-a", got, ok)
+	}
+}
+
+func TestSessionCachePersistenceKeepsUnselectedAliasOwnership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-affinity.cache")
+	selector := NewSessionAffinitySelector(nil)
+	t.Cleanup(selector.Stop)
+	const primary = "antigravity::hdr:session::model"
+	const alias = "antigravity::conv:affinity::model"
+	selector.cache.mu.Lock()
+	selector.cache.setAliasesLocked("auth-a", sessionBinding{
+		sessionID: "hdr:session", provider: "antigravity", callerScope: "caller",
+		aliasSessionIDs:     []string{"conv:affinity"},
+		affinityOnlyAliases: map[string]struct{}{"conv:affinity": {}},
+		aliasKeySessionIDs:  map[string]string{alias: "conv:affinity"},
+	}, false, false, selector.cache.now(), primary, alias)
+	selector.cache.mu.Unlock()
+	newSessionCachePersistence(selector.cache, path).flush()
+	restored := NewSessionAffinitySelector(nil)
+	t.Cleanup(restored.Stop)
+	restored.cache.configurePersistence(path, true)
+	if sid, _, _, _, ok := restored.cache.GetWithBinding(primary); !ok || sid != "hdr:session" {
+		t.Fatalf("unselected ownership lost: %q, %v", sid, ok)
+	}
+	if got := restored.cache.latestSessionAuth("hdr:session", nil, "caller"); got != "" {
+		t.Fatalf("unselected binding became a cross-model selection: %q", got)
+	}
+	restored.cache.InvalidateSessions([]string{"conv:affinity"})
+	if got, ok := restored.cache.Get(primary); !ok || got != "auth-a" {
+		t.Fatalf("releasing affinity alias removed its owner: %q, %v", got, ok)
+	}
+	if _, ok := restored.cache.Get(alias); ok {
+		t.Fatal("released affinity alias survived restart")
+	}
+}
+
+func TestSessionAffinityPersistenceRemembersReleasedOwner(t *testing.T) {
+	for _, lcp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lcp=%v", lcp), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session-affinity.cache")
+			selector := NewSessionAffinitySelector(nil)
+			t.Cleanup(selector.Stop)
+			options := func() cliproxyexecutor.Options {
+				opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller"}}
+				if lcp {
+					opts.SourceFormat = sdktranslator.FormatClaude
+					opts.OriginalRequest = []byte(`{"messages":[{"role":"user","content":"released session"}]}`)
+				} else {
+					opts.Headers = http.Header{"X-Session-Id": {"released-session"}}
+				}
+				return opts
+			}
+			before := options()
+			if _, errPick := selector.Pick(context.Background(), "antigravity", "model", before, []*Auth{{ID: "auth-a", Provider: "antigravity"}}); errPick != nil {
+				t.Fatal(errPick)
+			}
+			sessionID := "released-session"
+			if lcp {
+				sessionID, _ = before.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+			}
+			if selector.InvalidateSession(sessionID).Removed == 0 {
+				t.Fatal("fixture did not release a binding")
+			}
+			newSessionCachePersistence(selector.cache, path).flush()
+			restored := NewSessionAffinitySelector(nil)
+			t.Cleanup(restored.Stop)
+			restored.cache.configurePersistence(path, true)
+			after := options()
+			if _, errPick := restored.Pick(context.Background(), "antigravity", "model", after, []*Auth{{ID: "auth-b", Provider: "antigravity"}}); errPick != nil {
+				t.Fatal(errPick)
+			}
+			if crossAccount, _ := after.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !crossAccount {
+				t.Fatal("restart lost the released session's previous account")
+			}
+		})
+	}
 }
 
 func TestSessionAffinityPersistenceLCPRestartAndHandoff(t *testing.T) {
@@ -128,8 +244,8 @@ func TestSessionAffinityPersistenceRestartPreservesAliasesAndExpiry(t *testing.T
 	expires := time.Now().Add(25 * time.Minute).UTC()
 	selector.cache.mu.Lock()
 	entry := selector.cache.entries[primary]
-	selector.cache.replaceAliasGroupsLocked(picked.ID, expires, entry.aliases, entry.binding, entry)
-	selector.cache.replaceAliasGroupsLocked("expired-auth", time.Now().Add(-time.Minute), []string{sessionTestKey("expired")}, sessionBinding{})
+	selector.cache.replaceAliasGroupsLocked(picked.ID, expires, entry.aliases, entry.binding, entry.crossAccount, entry)
+	selector.cache.replaceAliasGroupsLocked("expired-auth", time.Now().Add(-time.Minute), []string{sessionTestKey("expired")}, sessionBinding{}, false)
 	selector.cache.mu.Unlock()
 	manager.StopAutoRefresh()
 
@@ -189,7 +305,7 @@ func TestSessionCachePersistenceRefreshDeleteAndEviction(t *testing.T) {
 	cache.SetAliases("b", sessionTestKey("keep"), sessionTestKey("delete"))
 	cache.mu.Lock()
 	entry := cache.entries[sessionTestKey("keep")]
-	cache.replaceAliasGroupsLocked(entry.authID, time.Now().Add(10*time.Minute), entry.aliases, entry.binding, entry)
+	cache.replaceAliasGroupsLocked(entry.authID, time.Now().Add(10*time.Minute), entry.aliases, entry.binding, entry.crossAccount, entry)
 	cache.mu.Unlock()
 	cache.flushPersistence()
 	initial := readSessionTestSnapshot(t, path).Groups[1].ExpiresAt

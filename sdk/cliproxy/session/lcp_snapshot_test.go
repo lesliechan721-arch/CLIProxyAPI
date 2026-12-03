@@ -5,6 +5,55 @@ import (
 	"time"
 )
 
+func TestMerklePrefixSnapshotPreservesCrossAccountLineage(t *testing.T) {
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	fingerprints := []string{"turn"}
+	binding := matcher.BindFingerprintsWithResult("scope", fingerprints, 1, "auth-b")
+	matcher.MarkCrossAccountSession("scope", binding.SessionID)
+	entries, _ := matcher.Snapshot()
+	restored := NewMerklePrefixMatcher(time.Hour)
+	restored.Restore(entries)
+	match, ok := restored.MatchFingerprints("scope", fingerprints, 1)
+	if !ok || match.AuthID != "auth-b" || !match.CrossAccount {
+		t.Fatalf("restored failover lineage = %+v, %v", match, ok)
+	}
+}
+
+func TestMerklePrefixSnapshotPreservesUnboundSessionOverOlderRoute(t *testing.T) {
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	for _, item := range []struct{ namespace, authID string }{{"old", "auth-a"}, {"new", "auth-b"}} {
+		matcher.BindFingerprintsWithSessionID(item.namespace, []string{"turn"}, nil, "", 1, item.authID, "session")
+	}
+	if !matcher.UnbindSessionBefore("new", "session", "auth-b", 0) {
+		t.Fatal("fixture did not unbind the newer route")
+	}
+	entries, _ := matcher.Snapshot()
+	restored := NewMerklePrefixMatcher(time.Hour)
+	restored.Restore(entries)
+	if route, ok := restored.PeekLatestSessionBinding("session"); ok {
+		t.Fatalf("restored an older credential after unbind: %+v", route)
+	}
+	match, ok := restored.MatchFingerprints("new", []string{"turn"}, 1)
+	if !ok || match.AuthID != "" || match.PreviousAuthID != "auth-b" || match.SessionID != "session" {
+		t.Fatalf("restored unbound lineage = %+v, %v", match, ok)
+	}
+	newBinding := restored.BindFingerprintsWithSessionID("fresh", []string{"turn"}, nil, "", 1, "auth-c", "session")
+	if route, ok := restored.PeekLatestSessionBinding(newBinding.SessionID); !ok || route.AuthID != "auth-c" {
+		t.Fatalf("new selection did not supersede restored unbind: %+v, %v", route, ok)
+	}
+}
+
+func TestMerklePrefixSnapshotCrossAccountMarkChangesRevision(t *testing.T) {
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	binding := matcher.BindFingerprintsWithResult("scope", []string{"turn"}, 1, "auth")
+	_, before := matcher.Snapshot()
+	matcher.MarkCrossAccountSession("scope", binding.SessionID)
+	_, after := matcher.Snapshot()
+	if after <= before {
+		t.Fatal("cross-account state change was not marked for persistence")
+	}
+}
+
 func TestMerklePrefixSnapshotRoundTripPreservesLineageAndContext(t *testing.T) {
 	const namespace = "openai:model:caller"
 	matcher := NewMerklePrefixMatcher(time.Hour)

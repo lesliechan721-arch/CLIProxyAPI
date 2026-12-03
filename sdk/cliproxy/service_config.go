@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,12 +59,26 @@ type configCommit struct {
 }
 
 type routingRuntimeState struct {
-	strategy                 string
-	sessionAffinity          bool
-	sessionAffinityTTL       time.Duration
-	sessionAffinitySubagents bool
-	persistencePath          string
-	sessionAffinityRebindOn  string
+	persistencePath               string
+	strategy                      string
+	sessionAffinity               bool
+	sessionAffinityTTL            time.Duration
+	sessionAffinitySubagents      bool
+	sessionAffinityRebindOn       string
+	sessionAffinityRebindOnModels []string
+}
+
+func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
+	return s.strategy == other.strategy &&
+		s.sessionAffinity == other.sessionAffinity &&
+		s.sessionAffinityTTL == other.sessionAffinityTTL &&
+		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
+		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn
+}
+
+func (s routingRuntimeState) equal(other routingRuntimeState) bool {
+	return s.sameSelectorConfigExceptRebindOnModels(other) &&
+		slices.Equal(s.sessionAffinityRebindOnModels, other.sessionAffinityRebindOnModels)
 }
 
 func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
@@ -109,6 +124,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		case coreauth.SessionAffinityRebindOnNever:
 			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnNever
 		}
+		state.sessionAffinityRebindOnModels = coreauth.NormalizeSessionAffinityRebindOnModels(cfg.Routing.SessionAffinityRebindOnModels)
 	}
 	return state
 }
@@ -138,6 +154,7 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 			TTL:              state.sessionAffinityTTL,
 			SubagentAffinity: &subagents,
 			RebindOn:         state.sessionAffinityRebindOn,
+			RebindOnModels:   state.sessionAffinityRebindOnModels,
 		})
 	}
 	return selector
@@ -291,12 +308,21 @@ func (s *Service) applyManagerConfig(ctx context.Context, commit configCommit) b
 	}
 	routingState := normalizedRoutingRuntimeState(commit.cfg)
 	previous := s.appliedRoutingState
-	if previous == nil || previous.strategy != routingState.strategy ||
-		previous.sessionAffinity != routingState.sessionAffinity ||
-		previous.sessionAffinityTTL != routingState.sessionAffinityTTL ||
-		previous.sessionAffinitySubagents != routingState.sessionAffinitySubagents ||
-		previous.sessionAffinityRebindOn != routingState.sessionAffinityRebindOn {
-		s.coreManager.SetSelector(newRoutingSelectorWithExisting(routingState, s.coreManager.Selector()))
+	if s.appliedRoutingState == nil || !s.appliedRoutingState.equal(routingState) {
+		if s.appliedRoutingState != nil &&
+			routingState.sessionAffinity &&
+			s.appliedRoutingState.sameSelectorConfigExceptRebindOnModels(routingState) {
+			if existingAffinity, ok := s.coreManager.Selector().(*coreauth.SessionAffinitySelector); ok && existingAffinity != nil {
+				existingAffinity.SetRebindOnModels(routingState.sessionAffinityRebindOnModels)
+				s.appliedRoutingState = &routingState
+			} else {
+				s.coreManager.SetSelector(newRoutingSelectorWithExisting(routingState, s.coreManager.Selector()))
+				s.appliedRoutingState = &routingState
+			}
+		} else {
+			s.coreManager.SetSelector(newRoutingSelectorWithExisting(routingState, s.coreManager.Selector()))
+			s.appliedRoutingState = &routingState
+		}
 	}
 	s.coreManager.ConfigureSessionAffinityPersistence(routingState.persistencePath, previous == nil)
 	s.appliedRoutingState = &routingState

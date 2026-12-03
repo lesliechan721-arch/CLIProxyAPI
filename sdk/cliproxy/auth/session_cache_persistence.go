@@ -15,27 +15,41 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const sessionSnapshotVersion = 1
+const sessionSnapshotVersion = 2
 
 type sessionSnapshot struct {
-	Version   int                                         `json:"version"`
-	Groups    []sessionSnapshotGroup                      `json:"groups"`
-	LCPGroups []cliproxysession.MerklePrefixSnapshotEntry `json:"lcp_groups,omitempty"`
+	Version            int                                                `json:"version"`
+	Groups             []sessionSnapshotGroup                             `json:"groups"`
+	LCPGroups          []cliproxysession.MerklePrefixSnapshotEntry        `json:"lcp_groups,omitempty"`
+	ReleasedHistory    []sessionSnapshotHistoryEntry                      `json:"released_history,omitempty"`
+	LCPReleasedHistory []cliproxysession.MerklePrefixHistorySnapshotEntry `json:"lcp_released_history,omitempty"`
+}
+
+type sessionSnapshotHistoryEntry struct {
+	Key          string `json:"key"`
+	AuthID       string `json:"auth_id"`
+	CrossAccount bool   `json:"cross_account,omitempty"`
 }
 
 // Groups are stored from oldest to newest to preserve whole-group eviction.
 type sessionSnapshotGroup struct {
-	AuthID    string                  `json:"auth_id"`
-	Aliases   []string                `json:"aliases"`
-	ExpiresAt time.Time               `json:"expires_at"`
-	Binding   *sessionSnapshotBinding `json:"binding,omitempty"`
+	AuthID       string                  `json:"auth_id"`
+	Aliases      []string                `json:"aliases"`
+	ExpiresAt    time.Time               `json:"expires_at"`
+	Binding      *sessionSnapshotBinding `json:"binding,omitempty"`
+	CrossAccount bool                    `json:"cross_account,omitempty"`
 }
 
 // Binding is optional so version-one snapshots without selection history remain valid.
 type sessionSnapshotBinding struct {
-	SessionID string `json:"session_id"`
-	Provider  string `json:"provider"`
-	Sequence  uint64 `json:"sequence"`
+	SessionID            string              `json:"session_id"`
+	Provider             string              `json:"provider"`
+	Sequence             uint64              `json:"sequence"`
+	CallerScope          string              `json:"caller_scope,omitempty"`
+	AliasSessionIDs      []string            `json:"alias_session_ids,omitempty"`
+	AffinityOnlyAliases  map[string]struct{} `json:"affinity_only_aliases,omitempty"`
+	AliasKeySessionIDs   map[string]string   `json:"alias_key_session_ids,omitempty"`
+	PrimaryKeySessionIDs map[string]string   `json:"primary_key_session_ids,omitempty"`
 }
 
 type sessionCachePersistence struct {
@@ -121,26 +135,40 @@ func (p *sessionCachePersistence) flush() {
 	p.flushMu.Lock()
 	defer p.flushMu.Unlock()
 	c := p.cache
-	lcpGroups, lcpRevision := c.matcher.Snapshot()
+	lcpState, lcpRevision := c.matcher.SnapshotState()
 	c.mu.Lock()
-	c.cleanupLocked(time.Now())
+	c.cleanupLocked(c.now())
 	revision := c.revision
 	if revision == p.savedRevision && lcpRevision == p.savedLCPRevision {
 		c.mu.Unlock()
 		return
 	}
-	snapshot := sessionSnapshot{Version: sessionSnapshotVersion, Groups: make([]sessionSnapshotGroup, 0, len(c.groups)), LCPGroups: lcpGroups}
+	snapshot := sessionSnapshot{Version: sessionSnapshotVersion, Groups: make([]sessionSnapshotGroup, 0, len(c.groups)), LCPGroups: lcpState.Groups, LCPReleasedHistory: lcpState.ReleasedHistory}
 	for element := c.evictionOrder.Front(); element != nil; element = element.Next() {
 		group := c.groups[element.Value.(string)]
 		stored := sessionSnapshotGroup{
 			AuthID: group.authID, Aliases: append([]string(nil), group.aliases...), ExpiresAt: group.expiresAt,
+			CrossAccount: group.crossAccount,
 		}
-		if group.binding.sequence != 0 {
+		if group.binding.sessionID != "" && group.binding.provider != "" {
 			stored.Binding = &sessionSnapshotBinding{
 				SessionID: group.binding.sessionID, Provider: group.binding.provider, Sequence: group.binding.sequence,
+				CallerScope:          group.binding.callerScope,
+				AliasSessionIDs:      append([]string(nil), group.binding.aliasSessionIDs...),
+				AffinityOnlyAliases:  cloneStringSet(group.binding.affinityOnlyAliases),
+				AliasKeySessionIDs:   cloneStringMap(group.binding.aliasKeySessionIDs),
+				PrimaryKeySessionIDs: cloneStringMap(group.binding.primaryKeySessionIDs),
 			}
 		}
 		snapshot.Groups = append(snapshot.Groups, stored)
+	}
+	if c.releasedHistory != nil {
+		for element := c.releasedHistory.order.Front(); element != nil; element = element.Next() {
+			entry := element.Value.(sessionHistoryEntry)
+			snapshot.ReleasedHistory = append(snapshot.ReleasedHistory, sessionSnapshotHistoryEntry{
+				Key: entry.key, AuthID: entry.authID, CrossAccount: entry.crossAccount,
+			})
+		}
 	}
 	c.mu.Unlock()
 	if errSave := p.save(p.path, snapshot); errSave != nil {
@@ -170,14 +198,14 @@ func (c *SessionCache) restoreSnapshot(path string) (uint64, bool) {
 		log.Warn("invalid session affinity snapshot; using memory cache")
 		return 0, false
 	}
-	if snapshot.Version != sessionSnapshotVersion {
+	if snapshot.Version != 1 && snapshot.Version != sessionSnapshotVersion {
 		log.Warn("unsupported session affinity snapshot version; using memory cache")
 		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	now := time.Now()
+	now := c.now()
 	unchanged := len(c.entries) == 0
 	invalid := false
 	restored := make(map[string]struct{})
@@ -212,16 +240,23 @@ func (c *SessionCache) restoreSnapshot(path string) (uint64, bool) {
 		}
 		binding := sessionBinding{}
 		if stored := group.Binding; stored != nil {
-			if stored.Sequence == 0 || strings.TrimSpace(stored.SessionID) == "" || strings.TrimSpace(stored.Provider) == "" {
+			if (stored.Sequence == 0 && snapshot.Version == 1) || strings.TrimSpace(stored.SessionID) == "" || strings.TrimSpace(stored.Provider) == "" {
 				// Invalid optional history must not discard an otherwise valid exact binding.
 				invalid = true
 				unchanged = false
 			} else {
-				binding = sessionBinding{sessionID: stored.SessionID, provider: stored.Provider, sequence: stored.Sequence}
+				binding = sessionBinding{
+					sessionID: stored.SessionID, provider: stored.Provider, sequence: stored.Sequence,
+					callerScope:          stored.CallerScope,
+					aliasSessionIDs:      compactBindingAliasSessionIDs(stored.SessionID, stored.AliasSessionIDs),
+					affinityOnlyAliases:  cloneStringSet(stored.AffinityOnlyAliases),
+					aliasKeySessionIDs:   cloneStringMap(stored.AliasKeySessionIDs),
+					primaryKeySessionIDs: cloneStringMap(stored.PrimaryKeySessionIDs),
+				}
 			}
 		}
 		groupCount := len(c.groups)
-		c.replaceAliasGroupsLocked(group.AuthID, group.ExpiresAt, group.Aliases, binding, previous...)
+		c.replaceAliasGroupsLocked(group.AuthID, group.ExpiresAt, group.Aliases, binding, group.CrossAccount, previous...)
 		restored[group.Aliases[0]] = struct{}{}
 		if len(c.groups) < groupCount+1 {
 			// Capacity pruning changes the persisted representation.
@@ -234,14 +269,17 @@ func (c *SessionCache) restoreSnapshot(path string) (uint64, bool) {
 	if invalid {
 		log.Warn("ignored invalid data in session affinity snapshot")
 	}
-	if c.matcher != nil && len(snapshot.LCPGroups) > 0 {
+	for _, entry := range snapshot.ReleasedHistory {
+		c.releasedHistory.record(entry.Key, entry.AuthID, entry.CrossAccount)
+	}
+	if c.matcher != nil && (len(snapshot.LCPGroups) > 0 || len(snapshot.LCPReleasedHistory) > 0) {
 		// Older snapshots grouped Gemini, Vertex and AI Studio under "google".
 		// The snapshot does not identify the provider, so do not reuse those bindings.
 		groups := slices.DeleteFunc(snapshot.LCPGroups, func(group cliproxysession.MerklePrefixSnapshotEntry) bool {
 			provider, _, _, ok := parseLCPNamespace(group.Namespace)
 			return ok && provider == "google"
 		})
-		c.matcher.Restore(groups)
+		c.matcher.RestoreState(cliproxysession.MerklePrefixSnapshot{Groups: groups, ReleasedHistory: snapshot.LCPReleasedHistory})
 		// Restored groups may be pruned or normalized by TTL and capacity bounds.
 		unchanged = false
 	}
